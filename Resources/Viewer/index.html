@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D Model Preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #171a21;
+      color: #e6ebf5;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+      user-select: none;
+    }
+    #canvas-container {
+      width: 100%;
+      height: 100%;
+      position: relative;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      outline: none;
+    }
+    .overlay-top-left {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      pointer-events: none;
+    }
+    .overlay-top-right {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      pointer-events: none;
+    }
+    .pill {
+      background: rgba(20, 24, 33, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: #d6deeb;
+    }
+    .overlay-bottom {
+      position: absolute;
+      bottom: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      pointer-events: none;
+      gap: 8px;
+    }
+    .toolbar {
+      display: flex;
+      gap: 5px;
+      pointer-events: auto;
+      flex-wrap: wrap;
+    }
+    button {
+      background: rgba(28, 33, 45, 0.85);
+      color: #e6ebf5;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 11px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover {
+      background: rgba(48, 56, 75, 0.92);
+    }
+    button.active {
+      background: rgba(10, 132, 255, 0.88);
+      border-color: rgba(10, 132, 255, 1);
+      color: #fff;
+    }
+    #status-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      pointer-events: none;
+      font-size: 12px;
+      color: #9aa6bc;
+      text-align: center;
+      padding: 20px;
+    }
+    #status-center.hidden { display: none; }
+    .error-text {
+      color: #ff7b72;
+      max-width: 420px;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container">
+    <div id="status-center">选择或拖入模型文件后可在此预览 3D 效果</div>
+    <div class="overlay-top-left" id="stats-bar" style="display: none;">
+      <span class="pill" id="stat-triangles">面数: -</span>
+      <span class="pill" id="stat-meshes">网格: -</span>
+      <span class="pill" id="stat-materials">材质/纹理: -</span>
+    </div>
+    <div class="overlay-top-right">
+      <span class="pill" id="loading-badge" style="display: none;">正在加载对比模型...</span>
+    </div>
+    <div class="overlay-bottom">
+      <div class="toolbar">
+        <button id="btn-reset" title="重置相机视角">重置视角</button>
+        <button id="btn-wireframe" title="切换线框模式">线框</button>
+        <button id="btn-grid" class="active" title="显示/隐藏地面网格">网格</button>
+        <button id="btn-rotate" title="自动旋转">旋转</button>
+        <button id="btn-bg" title="切换背景明暗">浅色背景</button>
+        <button id="btn-anim" style="display: none;" title="播放/暂停动画">暂停动画</button>
+      </div>
+      <span class="pill">左键旋转 · 右键平移 · 滚轮缩放</span>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from './build/three.module.js';
+    import { OrbitControls } from './jsm/controls/OrbitControls.js';
+    import { RoomEnvironment } from './jsm/environments/RoomEnvironment.js';
+    import { GLTFLoader } from './jsm/loaders/GLTFLoader.js';
+    import { DRACOLoader } from './jsm/loaders/DRACOLoader.js';
+    import { KTX2Loader } from './jsm/loaders/KTX2Loader.js';
+    import { MeshoptDecoder } from './jsm/libs/meshopt_decoder.module.js';
+
+    const container = document.getElementById('canvas-container');
+    const statusCenter = document.getElementById('status-center');
+    const statsBar = document.getElementById('stats-bar');
+    const loadingBadge = document.getElementById('loading-badge');
+    const statTriangles = document.getElementById('stat-triangles');
+    const statMeshes = document.getElementById('stat-meshes');
+    const statMaterials = document.getElementById('stat-materials');
+    const btnReset = document.getElementById('btn-reset');
+    const btnWireframe = document.getElementById('btn-wireframe');
+    const btnGrid = document.getElementById('btn-grid');
+    const btnRotate = document.getElementById('btn-rotate');
+    const btnBg = document.getElementById('btn-bg');
+    const btnAnim = document.getElementById('btn-anim');
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    container.insertBefore(renderer.domElement, container.firstChild);
+
+    const scene = new THREE.Scene();
+    const darkBg = new THREE.Color('#171a21');
+    const lightBg = new THREE.Color('#e9edf3');
+    let isLightBg = false;
+    scene.background = darkBg;
+
+    const pmremGenerator = new THREE.PMREMGenerator(renderer);
+    const roomEnv = new RoomEnvironment();
+    scene.environment = pmremGenerator.fromScene(roomEnv, 0.04).texture;
+    roomEnv.dispose();
+    pmremGenerator.dispose();
+
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.1);
+    dirLight.position.set(5, 10, 7);
+    scene.add(dirLight);
+    scene.add(new THREE.AmbientLight(0xffffff, 0.3));
+
+    const camera = new THREE.PerspectiveCamera(45, Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight), 0.01, 1000);
+    camera.position.set(0, 0, 2.5);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+
+    let gridHelper = new THREE.GridHelper(10, 20, 0x4b5568, 0x2c3342);
+    scene.add(gridHelper);
+
+    const dracoLoader = new DRACOLoader();
+    dracoLoader.setDecoderPath('./jsm/libs/draco/gltf/');
+
+    const ktx2Loader = new KTX2Loader();
+    ktx2Loader.setTranscoderPath('./jsm/libs/basis/');
+    ktx2Loader.detectSupport(renderer);
+
+    const gltfLoader = new GLTFLoader();
+    gltfLoader.setDRACOLoader(dracoLoader);
+    gltfLoader.setKTX2Loader(ktx2Loader);
+    gltfLoader.setMeshoptDecoder(MeshoptDecoder);
+
+    let animPaused = false;
+    let wireframeEnabled = false;
+    let savedCameraState = null;
+    const clock = new THREE.Clock();
+
+    function emptySlot() {
+      return {
+        url: null,
+        signature: '',
+        loadToken: 0,
+        root: null,
+        mixer: null,
+        animations: [],
+        stats: null,
+        loading: false,
+        error: null
+      };
+    }
+
+    let currentJob = {
+      jobId: null,
+      activeMode: 'compressed',
+      hasFramedOnce: false,
+      referenceOffset: null,
+      sharedAnimTime: 0,
+      slots: {
+        original: emptySlot(),
+        compressed: emptySlot()
+      }
+    };
+
+    function disposeObject(obj) {
+      if (!obj) return;
+      obj.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          for (const mat of mats) {
+            for (const key of Object.keys(mat)) {
+              const val = mat[key];
+              if (val && val.isTexture) val.dispose();
+            }
+            mat.dispose();
+          }
+        }
+      });
+    }
+
+    function clearSlot(slot) {
+      slot.loadToken++;
+      if (slot.mixer) {
+        slot.mixer.stopAllAction();
+        slot.mixer = null;
+      }
+      if (slot.root) {
+        scene.remove(slot.root);
+        disposeObject(slot.root);
+        slot.root = null;
+      }
+      slot.animations = [];
+      slot.stats = null;
+      slot.loading = false;
+      slot.error = null;
+    }
+
+    function applyWireframe(root, enabled) {
+      if (!root) return;
+      root.traverse((child) => {
+        if (child.isMesh && child.material) {
+          const mats = Array.isArray(child.material) ? child.material : [child.material];
+          mats.forEach((m) => { m.wireframe = enabled; });
+        }
+      });
+    }
+
+    function computeStats(root, animations) {
+      let meshCount = 0;
+      let triangleCount = 0;
+      const materialSet = new Set();
+      const textureSet = new Set();
+
+      root.traverse((child) => {
+        if (child.isMesh) {
+          meshCount++;
+          const geom = child.geometry;
+          if (geom) {
+            if (geom.index) {
+              triangleCount += Math.floor(geom.index.count / 3);
+            } else if (geom.attributes && geom.attributes.position) {
+              triangleCount += Math.floor(geom.attributes.position.count / 3);
+            }
+          }
+          if (child.material) {
+            const mats = Array.isArray(child.material) ? child.material : [child.material];
+            for (const mat of mats) {
+              materialSet.add(mat);
+              for (const key of Object.keys(mat)) {
+                const val = mat[key];
+                if (val && val.isTexture) textureSet.add(val);
+              }
+            }
+          }
+        }
+      });
+
+      return {
+        triangles: triangleCount,
+        meshes: meshCount,
+        materials: materialSet.size,
+        textures: textureSet.size,
+        animations: animations ? animations.length : 0
+      };
+    }
+
+    function alignAndFrameIfNeeded(object) {
+      const box = new THREE.Box3().setFromObject(object);
+      if (box.isEmpty()) {
+        if (!currentJob.hasFramedOnce) {
+          camera.position.set(0, 0, 2.5);
+          controls.target.set(0, 0, 0);
+          controls.update();
+          currentJob.hasFramedOnce = true;
+        }
+        return;
+      }
+
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+
+      // Use consistent offset across original & compressed versions so A/B switch stays pixel-aligned
+      if (!currentJob.referenceOffset) {
+        currentJob.referenceOffset = {
+          x: center.x,
+          y: box.min.y,
+          z: center.z
+        };
+      }
+
+      object.position.x -= currentJob.referenceOffset.x;
+      object.position.y -= currentJob.referenceOffset.y;
+      object.position.z -= currentJob.referenceOffset.z;
+
+      if (currentJob.hasFramedOnce) {
+        return;
+      }
+
+      const framedBox = new THREE.Box3().setFromObject(object);
+      const framedCenter = framedBox.getCenter(new THREE.Vector3());
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
+      renderer.setSize(w, h);
+      const vFov = camera.fov * (Math.PI / 180);
+      const aspect = Math.max(camera.aspect, 0.1);
+      const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+
+      const distV = (size.y * 0.5) / Math.tan(vFov * 0.5);
+      const distH = (size.x * 0.5) / Math.tan(hFov * 0.5);
+      let distance = Math.max(distV, distH) * 1.16 + size.z * 0.5;
+      distance = Math.max(distance, maxDim * 0.65, 0.15);
+
+      camera.near = Math.max(distance / 1000, 0.001);
+      camera.far = Math.max(distance * 100, 100);
+      camera.updateProjectionMatrix();
+
+      // Default front-facing (+Z) eye-level view
+      camera.position.set(
+        framedCenter.x,
+        framedCenter.y,
+        framedCenter.z + distance
+      );
+      controls.target.copy(framedCenter);
+      controls.update();
+
+      savedCameraState = {
+        position: camera.position.clone(),
+        target: controls.target.clone()
+      };
+      currentJob.hasFramedOnce = true;
+
+      scene.remove(gridHelper);
+      gridHelper.dispose();
+      const gridSize = Math.pow(10, Math.ceil(Math.log10(Math.max(maxDim * 2.5, 1))));
+      gridHelper = new THREE.GridHelper(
+        gridSize,
+        20,
+        isLightBg ? 0x9aa4b5 : 0x4b5568,
+        isLightBg ? 0xcbd3df : 0x2c3342
+      );
+      gridHelper.visible = btnGrid.classList.contains('active');
+      scene.add(gridHelper);
+    }
+
+    function updateVisibilityAndHUD() {
+      const mode = currentJob.activeMode;
+      const activeSlot = currentJob.slots[mode];
+      const otherMode = mode === 'compressed' ? 'original' : 'compressed';
+      const otherSlot = currentJob.slots[otherMode];
+
+      if (otherSlot.root) otherSlot.root.visible = false;
+
+      if (activeSlot.root) {
+        activeSlot.root.visible = true;
+        applyWireframe(activeSlot.root, wireframeEnabled);
+
+        if (activeSlot.mixer) {
+          activeSlot.mixer.setTime(currentJob.sharedAnimTime);
+          btnAnim.textContent = animPaused ? '播放动画' : '暂停动画';
+          btnAnim.style.display = 'inline-block';
+        } else {
+          btnAnim.style.display = 'none';
+        }
+
+        if (activeSlot.stats) {
+          statTriangles.textContent = `面数: ${activeSlot.stats.triangles.toLocaleString()}`;
+          statMeshes.textContent = `网格: ${activeSlot.stats.meshes}`;
+          statMaterials.textContent = `材质/纹理: ${activeSlot.stats.materials} / ${activeSlot.stats.textures}`;
+          statsBar.style.display = 'flex';
+        }
+
+        statusCenter.className = 'hidden';
+        loadingBadge.style.display = otherSlot.loading ? 'inline-block' : 'none';
+      } else if (activeSlot.loading) {
+        if (otherSlot.root) {
+          // Keep current visible model while loading comparison version
+          otherSlot.root.visible = true;
+          loadingBadge.style.display = 'inline-block';
+          statusCenter.className = 'hidden';
+        } else {
+          loadingBadge.style.display = 'none';
+          statusCenter.className = '';
+          statusCenter.textContent = '正在加载 3D 模型...';
+        }
+      } else if (activeSlot.error) {
+        loadingBadge.style.display = 'none';
+        statsBar.style.display = 'none';
+        btnAnim.style.display = 'none';
+        statusCenter.className = 'error-text';
+        statusCenter.textContent = `预览加载失败: ${activeSlot.error}`;
+      } else {
+        loadingBadge.style.display = 'none';
+        statsBar.style.display = 'none';
+        btnAnim.style.display = 'none';
+        statusCenter.className = '';
+        statusCenter.textContent = '选择或拖入模型文件后可在此预览 3D 效果';
+      }
+    }
+
+    function loadSlot(mode, onComplete) {
+      const slot = currentJob.slots[mode];
+      if (!slot.url || slot.loading || slot.root) {
+        if (onComplete) onComplete();
+        return;
+      }
+
+      const token = ++slot.loadToken;
+      const targetJobId = currentJob.jobId;
+      slot.loading = true;
+      slot.error = null;
+      updateVisibilityAndHUD();
+
+      gltfLoader.load(
+        slot.url,
+        (gltf) => {
+          if (token !== slot.loadToken || targetJobId !== currentJob.jobId) {
+            disposeObject(gltf.scene);
+            return;
+          }
+          slot.loading = false;
+          const root = gltf.scene || gltf.scenes[0];
+          if (!root) {
+            slot.error = '模型文件不包含有效场景节点。';
+            updateVisibilityAndHUD();
+            return;
+          }
+
+          root.visible = false;
+          scene.add(root);
+          alignAndFrameIfNeeded(root);
+
+          slot.root = root;
+          slot.animations = gltf.animations || [];
+          slot.stats = computeStats(root, slot.animations);
+
+          if (slot.animations.length > 0) {
+            const mixer = new THREE.AnimationMixer(root);
+            slot.animations.forEach((clip) => mixer.clipAction(clip).play());
+            mixer.setTime(currentJob.sharedAnimTime);
+            slot.mixer = mixer;
+          }
+
+          updateVisibilityAndHUD();
+          if (onComplete) onComplete();
+        },
+        undefined,
+        (error) => {
+          if (token !== slot.loadToken || targetJobId !== currentJob.jobId) return;
+          slot.loading = false;
+          slot.error = error?.message || String(error);
+          updateVisibilityAndHUD();
+        }
+      );
+    }
+
+    window.clearPreview = function(message) {
+      currentJob.jobId = null;
+      currentJob.hasFramedOnce = false;
+      currentJob.referenceOffset = null;
+      currentJob.sharedAnimTime = 0;
+      clearSlot(currentJob.slots.original);
+      clearSlot(currentJob.slots.compressed);
+      statsBar.style.display = 'none';
+      loadingBadge.style.display = 'none';
+      btnAnim.style.display = 'none';
+      statusCenter.className = '';
+      statusCenter.textContent = message || '选择或拖入模型文件后可在此预览 3D 效果';
+    };
+
+    window.syncJobModels = function(payload) {
+      const { jobId, originalUrl, originalSignature, compressedUrl, compressedSignature, activeMode } = payload;
+
+      if (!jobId || (!originalUrl && !compressedUrl)) {
+        window.clearPreview();
+        return;
+      }
+
+      const isNewJob = currentJob.jobId !== jobId;
+      if (isNewJob) {
+        clearSlot(currentJob.slots.original);
+        clearSlot(currentJob.slots.compressed);
+        currentJob.jobId = jobId;
+        currentJob.hasFramedOnce = false;
+        currentJob.referenceOffset = null;
+        currentJob.sharedAnimTime = 0;
+        savedCameraState = null;
+      }
+
+      // Check original slot changes
+      const origSlot = currentJob.slots.original;
+      if (origSlot.url !== originalUrl || origSlot.signature !== (originalSignature || '')) {
+        clearSlot(origSlot);
+        origSlot.url = originalUrl || null;
+        origSlot.signature = originalSignature || '';
+      }
+
+      // Check compressed slot changes
+      const compSlot = currentJob.slots.compressed;
+      if (compSlot.url !== compressedUrl || compSlot.signature !== (compressedSignature || '')) {
+        clearSlot(compSlot);
+        compSlot.url = compressedUrl || null;
+        compSlot.signature = compressedSignature || '';
+      }
+
+      const resolvedMode = (activeMode === 'compressed' && compSlot.url) ? 'compressed' : 'original';
+      currentJob.activeMode = resolvedMode;
+
+      const secondaryMode = resolvedMode === 'compressed' ? 'original' : 'compressed';
+      loadSlot(resolvedMode, () => {
+        if (currentJob.slots[secondaryMode].url) {
+          loadSlot(secondaryMode);
+        }
+      });
+      updateVisibilityAndHUD();
+    };
+
+    window.setActiveMode = function(mode) {
+      if (!currentJob.jobId) return;
+      const targetMode = (mode === 'compressed' && currentJob.slots.compressed.url) ? 'compressed' : 'original';
+      if (currentJob.activeMode === targetMode && currentJob.slots[targetMode].root) {
+        return;
+      }
+      currentJob.activeMode = targetMode;
+      const targetSlot = currentJob.slots[targetMode];
+      if (!targetSlot.root && !targetSlot.loading && targetSlot.url) {
+        loadSlot(targetMode);
+      }
+      updateVisibilityAndHUD();
+    };
+
+    btnReset.addEventListener('click', () => {
+      if (savedCameraState) {
+        camera.position.copy(savedCameraState.position);
+        controls.target.copy(savedCameraState.target);
+        controls.update();
+      }
+    });
+
+    btnWireframe.addEventListener('click', () => {
+      wireframeEnabled = !wireframeEnabled;
+      btnWireframe.classList.toggle('active', wireframeEnabled);
+      const activeSlot = currentJob.slots[currentJob.activeMode];
+      applyWireframe(activeSlot.root, wireframeEnabled);
+    });
+
+    btnGrid.addEventListener('click', () => {
+      const next = !btnGrid.classList.contains('active');
+      btnGrid.classList.toggle('active', next);
+      gridHelper.visible = next;
+    });
+
+    btnRotate.addEventListener('click', () => {
+      const next = !btnRotate.classList.contains('active');
+      btnRotate.classList.toggle('active', next);
+      controls.autoRotate = next;
+      controls.autoRotateSpeed = 2.0;
+    });
+
+    btnBg.addEventListener('click', () => {
+      isLightBg = !isLightBg;
+      scene.background = isLightBg ? lightBg : darkBg;
+      btnBg.textContent = isLightBg ? '深色背景' : '浅色背景';
+      const activeSlot = currentJob.slots[currentJob.activeMode];
+      if (activeSlot.root || currentJob.hasFramedOnce) {
+        const wasVisible = gridHelper.visible;
+        const size = gridHelper.geometry?.boundingSphere?.radius ? gridHelper.geometry.boundingSphere.radius * 1.4 : 10;
+        scene.remove(gridHelper);
+        gridHelper.dispose();
+        gridHelper = new THREE.GridHelper(
+          size,
+          20,
+          isLightBg ? 0x9aa4b5 : 0x4b5568,
+          isLightBg ? 0xcbd3df : 0x2c3342
+        );
+        gridHelper.visible = wasVisible;
+        scene.add(gridHelper);
+      }
+    });
+
+    btnAnim.addEventListener('click', () => {
+      animPaused = !animPaused;
+      btnAnim.textContent = animPaused ? '播放动画' : '暂停动画';
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    });
+    resizeObserver.observe(container);
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = clock.getDelta();
+      if (!animPaused) {
+        currentJob.sharedAnimTime += dt;
+        const activeSlot = currentJob.slots[currentJob.activeMode];
+        if (activeSlot && activeSlot.mixer) {
+          activeSlot.mixer.update(dt);
+        }
+      }
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    if (window.webkit?.messageHandlers?.viewerBridge) {
+      window.webkit.messageHandlers.viewerBridge.postMessage({ type: 'ready' });
+    }
+  </script>
+</body>
+</html>
